@@ -170,6 +170,17 @@ export class KVAdapter {
         return result;
     }
 
+    async updateUploadLabel(fileId, metadata, label, savedAt) {
+        // Workers KV 同一个键每秒只能写一次。只在审核完成得较快且确实要改标签时等待。
+        const delay = savedAt + 1000 - Date.now();
+        if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+        const current = await this.getWithMetadata(fileId);
+        if (current?.metadata?.TimeStamp !== metadata.TimeStamp || current.metadata.Label !== metadata.Label) return false;
+        // 到期时间未变，不重复写入清理标记。
+        await this.#kv.put(fileId, current.value, { metadata: { ...current.metadata, Label: label } });
+        return true;
+    }
+
     get(key, options = {}) {
         return this.#kv.get(key, options);
     }
@@ -190,6 +201,14 @@ export class KVAdapter {
         await this.delete(fileId);
         const expiresAt = getExpiresAt(metadata);
         if (expiresAt !== null) await this.expiry.removeMarker(buildExpiryMarkerKey(expiresAt, fileId));
+    }
+
+    async deleteFileIfUnchanged(fileId, record) {
+        // KV 不支持条件删除，写入前再次核对，尽量避免删除同路径的新文件。
+        const current = await this.getWithMetadata(fileId);
+        if (current?.value !== record.value || JSON.stringify(current.metadata) !== JSON.stringify(record.metadata)) return false;
+        await this.deleteFile(fileId, current.metadata);
+        return true;
     }
 
     async moveFile(fileId, newFileId, value, metadata) {
